@@ -2,14 +2,17 @@
 
 # wait for database to be ready
 echo "Waiting for database to be ready..."
-while ! nc -z postgres 5432; do
+while ! nc -z "${DB_HOST:-postgres}" "${DB_PORT:-5432}"; do
   sleep 1
 done
 echo "Database is ready!"
 
 # run database migrations
-echo "Running database migrations..."
-uv run alembic upgrade head
+# Kubernetes runs migrations once in a Job and sets RUN_MIGRATIONS=false on the replicas.
+if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
+  echo "Running database migrations..."
+  uv run alembic upgrade head
+fi
 
 # start application
 echo "Starting application..."

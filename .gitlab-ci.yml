@@ -1,0 +1,194 @@
+# Euraika Eigent. Port of the upstream GitHub Actions checks (.github/workflows/test.yml):
+# frontend guardrails and changed vitest suites on merge requests, backend pytest on MRs and main.
+# The group checks (Aikido, Duo review, pipeline integrity) are injected by the euraika policy.
+# Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip), upload the files to the
+# generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
+# Not ported: the Electron e2e jobs, the web + local brain smoke, and Windows (no Windows runner).
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [test, build, release]
+
+default:
+  tags: [nvme]
+  interruptible: true
+
+.uv:
+  variables:
+    UV_CACHE_DIR: $CI_PROJECT_DIR/.uv-cache
+  cache:
+    - key:
+        files: [backend/uv.lock]
+      paths: [.uv-cache]
+
+frontend-guardrails:
+  extends: .uv
+  stage: test
+  image: node:20-bookworm
+  variables:
+    GIT_DEPTH: 0  # changed-file checks diff against the MR base
+  cache:
+    - key:
+        files: [backend/uv.lock]
+      paths: [.uv-cache]
+    - key: npm-$CI_COMMIT_REF_SLUG
+      fallback_keys: [npm-$CI_DEFAULT_BRANCH]
+      paths: [.npm]
+  before_script:
+    - npm install --ignore-scripts --cache .npm --no-audit --no-fund
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - uv python install 3.11
+    - (cd backend && uv sync)
+  script:
+    - npm run type-check
+    - bash scripts/check-electron-access.sh
+    - npm run check:design-tokens
+    - npm run verify:tailwind4
+    - npm run check:design-system:clean-tree
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        export FORMAT_BASE_SHA="$CI_MERGE_REQUEST_DIFF_BASE_SHA" FORMAT_HEAD_SHA="$CI_COMMIT_SHA"
+        export VITEST_BASE_SHA="$CI_MERGE_REQUEST_DIFF_BASE_SHA" VITEST_HEAD_SHA="$CI_COMMIT_SHA"
+        node scripts/check-changed-format.mjs
+        node scripts/run-changed-vitest.mjs
+      fi
+    # The legacy renderer behind VITE_CHATBOX_EVENT_BUS=false must stay green (rollback build).
+    - >-
+      VITE_CHATBOX_EVENT_BUS=false npx vitest run --config vitest.config.ts
+      test/unit/components/ChatBox
+      test/unit/store/chatStore.test.ts
+      test/unit/store/restoredRunApproval.test.ts
+      test/unit/store/chatEventProjectionBridge.test.ts
+  artifacts:
+    when: always
+    reports:
+      junit: test-results/junit.xml
+
+backend-tests:
+  extends: .uv
+  stage: test
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm
+  script:
+    # Run as a non-root user: the git authorization tests chmod files to 0, which root ignores.
+    - useradd -m ci && mkdir -p test-results && chown -R ci "$CI_PROJECT_DIR"
+    - runuser -u ci -- sh -c 'cd backend && uv sync && uv run pytest tests/app -v --junitxml=../test-results/pytest.xml'
+  artifacts:
+    when: always
+    reports:
+      junit: test-results/pytest.xml
+
+# --- Server image (server/, self-hosted account/config backend) ------------------------------
+# Built with kaniko (no Docker daemon). MRs that touch server/ build it without pushing; main pushes <registry>/server:<sha> for the
+# onprem deployment (infrastructure-platform gitops/onprem/apps/eigent-server pins sha + digest).
+.server-image:
+  stage: build
+  interruptible: false
+  image:
+    name: git.euraika.net:5050/euraika/ci-templates/mirror/kaniko-executor:v1.23.2-debug@sha256:fb6d29da5792b6b9886bb132d1bb600bec79a47a31e4c152df3e52de9c561a44
+    entrypoint: [""]
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/server
+
+server-image-mr:
+  extends: .server-image
+  script:
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/server/Dockerfile" --no-push
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [server/**/*, .gitlab-ci.yml]
+
+server-image-main:
+  extends: .server-image
+  script:
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"${CI_REGISTRY}\":{\"auth\":\"$(printf "%s:%s" "${CI_REGISTRY_USER}" "${CI_REGISTRY_PASSWORD}" | base64 | tr -d '\n')\"}}}" > /kaniko/.docker/config.json
+    # :main is what the onprem token-rotator verifies; the deployment pins <sha>@<digest> from server-image.txt.
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/server/Dockerfile" --destination "$IMAGE:$CI_COMMIT_SHA" --destination "$IMAGE:main" --digest-file digest.txt
+    - echo "$IMAGE:$CI_COMMIT_SHA@$(cat digest.txt)" | tee server-image.txt
+  artifacts:
+    paths: [server-image.txt]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [server/**/*]
+
+# --- Release (version tags only) -------------------------------------------------------------
+# Optional CI/CD variables: VITE_* (cloud endpoints baked into the build), and for a signed and
+# notarized macOS build CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD,
+# APPLE_TEAM_ID. Without them electron-builder produces an unsigned build.
+.upload-assets:
+  script:
+    - |
+      # Upload each installer and write "name url" lines for the release job.
+      for f in release/*.AppImage release/*.dmg release/*.zip release/*.blockmap release/latest*.yml; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        curl --fail -sS --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$f" "$PACKAGE_URL/$name" >/dev/null
+        echo "$name $PACKAGE_URL/$name" >> "assets-$CI_JOB_NAME.txt"
+      done
+      test -s "assets-$CI_JOB_NAME.txt"
+
+.release-build:
+  stage: build
+  interruptible: false
+  timeout: 2h
+  variables:
+    PACKAGE_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/eigent/${CI_COMMIT_TAG}
+  artifacts:
+    paths: ["assets-*.txt"]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+
+release-linux:
+  extends: .release-build
+  image: node:20-bookworm
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq libfuse2 >/dev/null
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - npm install -g bun
+    - npm install --no-audit --no-fund
+  script:
+    - npm run build:linux
+    - !reference [.upload-assets, script]
+
+release-macos:
+  extends: .release-build
+  tags: [macos]  # shell runner on a Mac with node 20, uv and Xcode tools
+  before_script:
+    - rm -rf node_modules release
+    - command -v bun || npm install -g bun
+    - npm install --no-audit --no-fund
+  script:
+    # electron-builder signs many files at once; raise the open-file limit (EMFILE).
+    - ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
+    - npm run build:mac -- --arm64
+    - !reference [.upload-assets, script]
+
+publish-release:
+  stage: release
+  image:
+    name: registry.gitlab.com/gitlab-org/cli:latest
+    entrypoint: [""]
+  interruptible: false
+  needs: [release-linux, release-macos]
+  variables:
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+  script:
+    - |
+      links=""
+      for line in $(cat assets-*.txt | tr ' ' '|'); do
+        name=${line%%|*}; url=${line#*|}
+        case "$name" in *.blockmap|latest*.yml) type=other ;; *) type=package ;; esac
+        links="$links{\"name\":\"$name\",\"url\":\"$url\",\"link_type\":\"$type\"},"
+      done
+      glab release create "$CI_COMMIT_TAG" --name "Eigent $CI_COMMIT_TAG" \
+        --notes "Desktop builds for $CI_COMMIT_TAG (Linux AppImage, macOS arm64)." \
+        --assets-links "[${links%,}]"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
