@@ -112,6 +112,7 @@ server-image-main:
   script:
     - docker build -f server/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
     - docker push "$IMAGE:$CI_COMMIT_SHA"
+    - docker tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main" && docker push "$IMAGE:main"  # token-rotator verify
     - docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$CI_COMMIT_SHA" | tee server-image.txt
   artifacts:
     paths: [server-image.txt]
