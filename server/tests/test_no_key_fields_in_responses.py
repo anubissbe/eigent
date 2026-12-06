@@ -41,6 +41,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 from app.core.environment import auto_include_routers
+from tests._routes import flat_api_routes
 
 # Words that mark a field as key-like, matched on the parts of a snake_case name.
 SECRET_WORDS = {
@@ -115,7 +116,7 @@ def registered_routes() -> list[APIRoute]:
     router = APIRouter()
     auto_include_routers(router, "", "app/domains")
     auto_include_routers(router, "", "app/api")
-    return [route for route in router.routes if isinstance(route, APIRoute)]
+    return flat_api_routes(router.routes)
 
 
 def labels(route: APIRoute) -> list[str]:
