@@ -200,7 +200,8 @@ release-windows:
     - node --version
     - if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { irm https://astral.sh/uv/install.ps1 | iex; $env:Path = "$env:USERPROFILE\.local\bin;$env:Path" }
     - if (-not (Get-Command bun -ErrorAction SilentlyContinue)) { npm install -g bun }
-    - Remove-Item -Recurse -Force node_modules, release -ErrorAction SilentlyContinue
+    # Test-Path first: a missing path leaves $? false even with -ErrorAction SilentlyContinue/Ignore, and the runner then exits 1
+    - foreach ($d in 'node_modules', 'release') { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
     - npm install --no-audit --no-fund
   script:
     - npm run build:win
