@@ -80,6 +80,10 @@ backend-tests:
     # Run as a non-root user: the git authorization tests chmod files to 0, which root ignores.
     - useradd -m ci && mkdir -p test-results && chown -R ci "$CI_PROJECT_DIR"
     - runuser -u ci -- sh -c 'cd backend && uv sync && uv run pytest tests/app -v --junitxml=../test-results/pytest.xml'
+  after_script:
+    # The docker runner reuses the build directory per slot; left owned by `ci`, the next job's git
+    # refuses it ("dubious ownership"), which e.g. check:design-system:clean-tree reports as dirty tokens.
+    - chown -R root:root "$CI_PROJECT_DIR"
   artifacts:
     when: always
     reports:
