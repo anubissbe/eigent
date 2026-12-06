@@ -1,0 +1,82 @@
+# Euraika Eigent. Port of the upstream GitHub Actions checks (.github/workflows/test.yml):
+# frontend guardrails and changed vitest suites on merge requests, backend pytest on MRs and main.
+# The group checks (Aikido, Duo review, pipeline integrity) are injected by the euraika policy.
+# Not ported: the Electron e2e jobs (xvfb + Electron runtime) and the web + local brain smoke.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [test]
+
+default:
+  tags: [nvme]
+  interruptible: true
+
+.uv:
+  variables:
+    UV_CACHE_DIR: $CI_PROJECT_DIR/.uv-cache
+  cache:
+    - key:
+        files: [backend/uv.lock]
+      paths: [.uv-cache]
+
+frontend-guardrails:
+  extends: .uv
+  stage: test
+  image: node:20-bookworm
+  variables:
+    GIT_DEPTH: 0  # changed-file checks diff against the MR base
+  cache:
+    - key:
+        files: [backend/uv.lock]
+      paths: [.uv-cache]
+    - key: npm-$CI_COMMIT_REF_SLUG
+      fallback_keys: [npm-$CI_DEFAULT_BRANCH]
+      paths: [.npm]
+  before_script:
+    - npm install --ignore-scripts --cache .npm --no-audit --no-fund
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - uv python install 3.11
+    - (cd backend && uv sync)
+  script:
+    - npm run type-check
+    - bash scripts/check-electron-access.sh
+    - npm run check:design-tokens
+    - npm run verify:tailwind4
+    - npm run check:design-system:clean-tree
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        export FORMAT_BASE_SHA="$CI_MERGE_REQUEST_DIFF_BASE_SHA" FORMAT_HEAD_SHA="$CI_COMMIT_SHA"
+        export VITEST_BASE_SHA="$CI_MERGE_REQUEST_DIFF_BASE_SHA" VITEST_HEAD_SHA="$CI_COMMIT_SHA"
+        node scripts/check-changed-format.mjs
+        node scripts/run-changed-vitest.mjs
+      fi
+    # The legacy renderer behind VITE_CHATBOX_EVENT_BUS=false must stay green (rollback build).
+    - >-
+      VITE_CHATBOX_EVENT_BUS=false npx vitest run --config vitest.config.ts
+      test/unit/components/ChatBox
+      test/unit/store/chatStore.test.ts
+      test/unit/store/restoredRunApproval.test.ts
+      test/unit/store/chatEventProjectionBridge.test.ts
+  artifacts:
+    when: always
+    reports:
+      junit: test-results/junit.xml
+
+backend-tests:
+  extends: .uv
+  stage: test
+  image: ghcr.io/astral-sh/uv:python3.11-bookworm
+  script:
+    - cd backend
+    - uv sync
+    - uv run pytest tests/app -v --junitxml=../test-results/pytest.xml
+  artifacts:
+    when: always
+    reports:
+      junit: test-results/pytest.xml
