@@ -4,11 +4,6 @@
 # Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip), upload the files to the
 # generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
 # Not ported: the Electron e2e jobs, the web + local brain smoke, and Windows (no Windows runner).
-include:
-  - project: euraika/ci-templates
-    ref: 0d4372d45d8e73471ae8baf300b88535421cdedf
-    file: /templates/docker.yml
-
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -89,20 +84,21 @@ backend-tests:
       junit: test-results/pytest.xml
 
 # --- Server image (server/, self-hosted account/config backend) ------------------------------
-# MRs that touch server/ build it without pushing; main pushes <registry>/server:<sha> for the
+# Built with kaniko (no Docker daemon). MRs that touch server/ build it without pushing; main pushes <registry>/server:<sha> for the
 # onprem deployment (infrastructure-platform gitops/onprem/apps/eigent-server pins sha + digest).
 .server-image:
-  extends: .docker-build-dind
   stage: build
   interruptible: false
+  image:
+    name: git.euraika.net:5050/euraika/ci-templates/mirror/kaniko-executor:v1.23.2-debug@sha256:fb6d29da5792b6b9886bb132d1bb600bec79a47a31e4c152df3e52de9c561a44
+    entrypoint: [""]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/server
 
 server-image-mr:
   extends: .server-image
-  before_script: []
   script:
-    - docker build -f server/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/server/Dockerfile" --no-push
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: [server/**/*, .gitlab-ci.yml]
@@ -110,10 +106,11 @@ server-image-mr:
 server-image-main:
   extends: .server-image
   script:
-    - docker build -f server/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
-    - docker push "$IMAGE:$CI_COMMIT_SHA"
-    - docker tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main" && docker push "$IMAGE:main"  # token-rotator verify
-    - docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$CI_COMMIT_SHA" | tee server-image.txt
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"${CI_REGISTRY}\":{\"auth\":\"$(printf "%s:%s" "${CI_REGISTRY_USER}" "${CI_REGISTRY_PASSWORD}" | base64 | tr -d '\n')\"}}}" > /kaniko/.docker/config.json
+    # :main is what the onprem token-rotator verifies; the deployment pins <sha>@<digest> from server-image.txt.
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/server/Dockerfile" --destination "$IMAGE:$CI_COMMIT_SHA" --destination "$IMAGE:main" --digest-file digest.txt
+    - echo "$IMAGE:$CI_COMMIT_SHA@$(cat digest.txt)" | tee server-image.txt
   artifacts:
     paths: [server-image.txt]
   rules:
