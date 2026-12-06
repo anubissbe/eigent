@@ -3,6 +3,8 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
+from tests._routes import flat_api_routes
+
 MIGRATED_MODULES = (
     "app/domains/remote_control/api/command_control_controller.py",
     "app/domains/remote_control/service/command_control_service.py",
@@ -100,7 +102,7 @@ def test_command_control_routes_load_through_server_discovery(server_root: Path,
         "",
         str(server_root / "app/domains/remote_control/api"),
     )
-    route_paths = {route.path for route in api.routes}
+    route_paths = {route.path for route in flat_api_routes(api.routes)}
 
     assert "/sync/devices/register" in route_paths
     assert "/sync/commands/pending" in route_paths
