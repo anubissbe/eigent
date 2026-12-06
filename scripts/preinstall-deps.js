@@ -718,7 +718,9 @@ async function installBun() {
     const paths = output
       .split(/[\r\n]+/)
       .map((p) => p.trim())
-      .filter((p) => p && !p.includes('INFO:'));
+      .filter((p) => p && !p.includes('INFO:'))
+      // On Windows `where bun` also lists npm's extensionless shell shim; copied as bun.exe it does not run.
+      .filter((p) => platform !== 'win32' || p.toLowerCase().endsWith('.exe'));
 
     for (const systemBunPath of paths) {
       if (systemBunPath && fs.existsSync(systemBunPath)) {
@@ -739,9 +741,10 @@ async function installBun() {
       }).trim();
       const commonPaths = [
         path.join(npmPrefix, 'bun.exe'),
-        path.join(npmPrefix, 'bun.cmd'),
+        // `npm install -g bun` leaves only .cmd/.ps1 shims in the prefix; the binary is in the package.
+        path.join(npmPrefix, 'node_modules', 'bun', 'bin', 'bun.exe'),
         path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'bun.exe'),
-        path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'bun.cmd'),
+        path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', 'bun', 'bin', 'bun.exe'),
         path.join(os.homedir(), 'AppData', 'Local', 'npm', 'bun.exe'),
         path.join(os.homedir(), '.bun', 'bin', 'bun.exe'),
         'C:\\Program Files\\nodejs\\bun.exe',

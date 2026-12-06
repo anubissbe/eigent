@@ -1,12 +1,14 @@
 # Euraika Eigent. Port of the upstream GitHub Actions checks (.github/workflows/test.yml):
 # frontend guardrails and changed vitest suites on merge requests, backend pytest on MRs and main.
 # The group checks (Aikido, Duo review, pipeline integrity) are injected by the euraika policy.
-# Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip), upload the files to the
-# generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
-# Not ported: the Electron e2e jobs, the web + local brain smoke, and Windows (no Windows runner).
+# Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip, Windows NSIS installer), upload
+# the files to the generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
+# A pipeline run with RELEASE_DRY_RUN=true builds Linux and Windows without uploading or releasing.
+# Not ported: the Electron e2e jobs and the web + local brain smoke.
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $RELEASE_DRY_RUN == "true"
     - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -129,6 +131,7 @@ server-image-main:
   script:
     - |
       # Upload each installer and write "name url" lines for the release job.
+      if [ -z "$CI_COMMIT_TAG" ]; then ls -la release; exit 0; fi  # dry run: build only
       for f in release/*.AppImage release/*.dmg release/*.zip release/*.blockmap release/latest*.yml; do
         [ -f "$f" ] || continue
         name=$(basename "$f")
@@ -147,6 +150,7 @@ server-image-main:
     paths: ["assets-*.txt"]
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $RELEASE_DRY_RUN == "true"
 
 release-linux:
   extends: .release-build
@@ -173,6 +177,44 @@ release-macos:
     - ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
     - npm run build:mac -- --arm64
     - !reference [.upload-assets, script]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/  # no dry run: the macOS runner is not always online
+
+release-windows:
+  extends: .release-build
+  tags: [windows, shell]  # PowerShell shell runner with git; the job brings its own Node, uv and bun
+  variables:
+    NODE_VERSION: v22.23.5
+  before_script:
+    - |
+      # Portable Node from nodejs.org, checksum-verified and kept in TEMP for later jobs.
+      $node = "node-$env:NODE_VERSION-win-x64"
+      if (-not (Test-Path "$env:TEMP\$node\node.exe")) {
+        $base = "https://nodejs.org/dist/$env:NODE_VERSION"
+        Invoke-WebRequest "$base/$node.zip" -OutFile "$env:TEMP\$node.zip"
+        $line = ((Invoke-WebRequest "$base/SHASUMS256.txt").Content -split "`n") | Where-Object { $_ -match " $node\.zip$" }
+        if ((Get-FileHash "$env:TEMP\$node.zip" -Algorithm SHA256).Hash -ne ($line -split '\s+')[0].ToUpper()) { throw "Node checksum mismatch" }
+        Expand-Archive "$env:TEMP\$node.zip" -DestinationPath $env:TEMP -Force
+      }
+      $env:Path = "$env:TEMP\$node;$env:Path"
+    - node --version
+    - if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { irm https://astral.sh/uv/install.ps1 | iex; $env:Path = "$env:USERPROFILE\.local\bin;$env:Path" }
+    - if (-not (Get-Command bun -ErrorAction SilentlyContinue)) { npm install -g bun }
+    # Test-Path first: a missing path leaves $? false even with -ErrorAction SilentlyContinue/Ignore, and the runner then exits 1
+    - foreach ($d in 'node_modules', 'release') { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+    - npm install --no-audit --no-fund
+  script:
+    - npm run build:win
+    - resources\prebuilt\bin\bun.exe --version  # the bundled bun must run, or the installer ships a broken one
+    - |
+      if (-not $env:CI_COMMIT_TAG) { Get-ChildItem release; exit 0 }  # dry run: build only
+      $list = "assets-$env:CI_JOB_NAME.txt"
+      Get-ChildItem release -File | Where-Object { $_.Name -like '*.exe' -or $_.Name -like '*.blockmap' -or $_.Name -like 'latest*.yml' } | ForEach-Object {
+        curl.exe --fail -sS --header "JOB-TOKEN: $env:CI_JOB_TOKEN" --upload-file $_.FullName "$env:PACKAGE_URL/$($_.Name)"
+        if ($LASTEXITCODE) { exit 1 }
+        Add-Content $list "$($_.Name) $env:PACKAGE_URL/$($_.Name)"
+      }
+      if (-not (Test-Path $list)) { exit 1 }
 
 publish-release:
   stage: release
@@ -180,19 +222,19 @@ publish-release:
     name: registry.gitlab.com/gitlab-org/cli:latest
     entrypoint: [""]
   interruptible: false
-  needs: [release-linux, release-macos]
+  needs: [release-linux, release-macos, release-windows]
   variables:
     GLAB_ENABLE_CI_AUTOLOGIN: "true"
   script:
     - |
       links=""
-      for line in $(cat assets-*.txt | tr ' ' '|'); do
+      for line in $(cat assets-*.txt | tr -d '\r' | tr ' ' '|'); do  # Windows writes CRLF
         name=${line%%|*}; url=${line#*|}
         case "$name" in *.blockmap|latest*.yml) type=other ;; *) type=package ;; esac
         links="$links{\"name\":\"$name\",\"url\":\"$url\",\"link_type\":\"$type\"},"
       done
       glab release create "$CI_COMMIT_TAG" --name "Eigent $CI_COMMIT_TAG" \
-        --notes "Desktop builds for $CI_COMMIT_TAG (Linux AppImage, macOS arm64)." \
+        --notes "Desktop builds for $CI_COMMIT_TAG (Linux AppImage, macOS arm64, Windows x64)." \
         --assets-links "[${links%,}]"
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/

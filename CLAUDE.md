@@ -57,6 +57,8 @@ or call `.venv/bin/python` directly. Standalone env vars (`EIGENT_BRAIN_PORT`,
 
 `server/`: see `server/README_EN.md` (Docker Compose).
 
+CI, desktop releases and runners (git.euraika.net): see `docs/gitlab-ci.md`.
+
 ## Architecture
 
 **Process model.** Electron main (`electron/main/index.ts`, `init.ts`) finds a
