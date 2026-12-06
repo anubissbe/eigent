@@ -100,8 +100,12 @@ installed by the job. The config lives in `~/.gitlab-runner/config.toml`.
 To stop the runner, run `brew services stop gitlab-runner`. A tag release
 waits in `publish-release` until the macOS build has run.
 
-The Windows job needs Node and git on the runner. It installs `uv` and
+The Windows job needs only git on the runner. It downloads a pinned,
+checksum-verified Node (`NODE_VERSION`) into `TEMP` and installs `uv` and
 `bun` when they are missing.
+
+Do not push to a branch while its dry run is running. The push starts a new
+pipeline, and auto-cancel of redundant pipelines cancels the dry run.
 
 ## Aikido baseline
 

@@ -178,8 +178,21 @@ release-macos:
 
 release-windows:
   extends: .release-build
-  tags: [windows, shell]  # PowerShell shell runner; needs node 20 and git, installs uv and bun when missing
+  tags: [windows, shell]  # PowerShell shell runner with git; the job brings its own Node, uv and bun
+  variables:
+    NODE_VERSION: v22.23.5
   before_script:
+    - |
+      # Portable Node from nodejs.org, checksum-verified and kept in TEMP for later jobs.
+      $node = "node-$env:NODE_VERSION-win-x64"
+      if (-not (Test-Path "$env:TEMP\$node\node.exe")) {
+        $base = "https://nodejs.org/dist/$env:NODE_VERSION"
+        Invoke-WebRequest "$base/$node.zip" -OutFile "$env:TEMP\$node.zip"
+        $line = ((Invoke-WebRequest "$base/SHASUMS256.txt").Content -split "`n") | Where-Object { $_ -match " $node\.zip$" }
+        if ((Get-FileHash "$env:TEMP\$node.zip" -Algorithm SHA256).Hash -ne ($line -split '\s+')[0].ToUpper()) { throw "Node checksum mismatch" }
+        Expand-Archive "$env:TEMP\$node.zip" -DestinationPath $env:TEMP -Force
+      }
+      $env:Path = "$env:TEMP\$node;$env:Path"
     - node --version
     - if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { irm https://astral.sh/uv/install.ps1 | iex; $env:Path = "$env:USERPROFILE\.local\bin;$env:Path" }
     - if (-not (Get-Command bun -ErrorAction SilentlyContinue)) { npm install -g bun }
