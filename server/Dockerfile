@@ -23,7 +23,6 @@ ENV UV_COMPILE_BYTECODE=0
 # Copy from the cache instead of linking since it's a mounted volume
 ENV UV_LINK_MODE=copy
 
-ENV UV_PYTHON_INSTALL_MIRROR=https://registry.npmmirror.com/-/binary/python-build-standalone
 
 ARG database_url
 ENV database_url=$database_url
@@ -65,6 +64,10 @@ RUN sed -i 's/\r$//' /app/celery/beat/start && chmod +x /app/celery/beat/start
 # Uses --mount=type=bind to access .git without adding it to a layer.
 RUN --mount=type=bind,source=.git,target=/tmp/.git \
     echo "EIGENT_SERVER_GIT_COMMIT=$(git --git-dir=/tmp/.git log -1 --format=%H -- server/ 2>/dev/null || echo unknown)" > /app/.image_env
+
+# Non-root runtime user (Kubernetes PSA restricted); /app stays writable for uploads and celerybeat.pid.
+RUN useradd --uid 10001 --create-home app && chown -R 10001:10001 /app
+USER 10001
 
 # Reset the entrypoint, don't invoke `uv`
 ENTRYPOINT []

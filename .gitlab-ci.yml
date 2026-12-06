@@ -4,6 +4,11 @@
 # Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip), upload the files to the
 # generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
 # Not ported: the Electron e2e jobs, the web + local brain smoke, and Windows (no Windows runner).
+include:
+  - project: euraika/ci-templates
+    ref: 0d4372d45d8e73471ae8baf300b88535421cdedf
+    file: /templates/docker.yml
+
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -82,6 +87,37 @@ backend-tests:
     when: always
     reports:
       junit: test-results/pytest.xml
+
+# --- Server image (server/, self-hosted account/config backend) ------------------------------
+# MRs that touch server/ build it without pushing; main pushes <registry>/server:<sha> for the
+# onprem deployment (infrastructure-platform gitops/onprem/apps/eigent-server pins sha + digest).
+.server-image:
+  extends: .docker-build-dind
+  stage: build
+  interruptible: false
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/server
+
+server-image-mr:
+  extends: .server-image
+  before_script: []
+  script:
+    - docker build -f server/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [server/**/*, .gitlab-ci.yml]
+
+server-image-main:
+  extends: .server-image
+  script:
+    - docker build -f server/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
+    - docker push "$IMAGE:$CI_COMMIT_SHA"
+    - docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$CI_COMMIT_SHA" | tee server-image.txt
+  artifacts:
+    paths: [server-image.txt]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [server/**/*]
 
 # --- Release (version tags only) -------------------------------------------------------------
 # Optional CI/CD variables: VITE_* (cloud endpoints baked into the build), and for a signed and
