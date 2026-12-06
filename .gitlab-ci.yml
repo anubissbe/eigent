@@ -188,6 +188,7 @@ release-windows:
   before_script:
     - |
       # Portable Node from nodejs.org, checksum-verified and kept in TEMP for later jobs.
+      New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null  # the runner's TEMP dir can be cleaned away between jobs
       $node = "node-$env:NODE_VERSION-win-x64"
       if (-not (Test-Path "$env:TEMP\$node\node.exe")) {
         $base = "https://nodejs.org/dist/$env:NODE_VERSION"
