@@ -1,7 +1,9 @@
 # Euraika Eigent. Port of the upstream GitHub Actions checks (.github/workflows/test.yml):
 # frontend guardrails and changed vitest suites on merge requests, backend pytest on MRs and main.
 # The group checks (Aikido, Duo review, pipeline integrity) are injected by the euraika policy.
-# Not ported: the Electron e2e jobs (xvfb + Electron runtime) and the web + local brain smoke.
+# Version tags (v*) build the desktop app (Linux AppImage, macOS dmg/zip), upload the files to the
+# generic package registry and create a GitLab Release (port of .github/workflows/build.yml).
+# Not ported: the Electron e2e jobs, the web + local brain smoke, and Windows (no Windows runner).
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -10,7 +12,7 @@ workflow:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
-stages: [test]
+stages: [test, build, release]
 
 default:
   tags: [nvme]
@@ -80,3 +82,79 @@ backend-tests:
     when: always
     reports:
       junit: test-results/pytest.xml
+
+# --- Release (version tags only) -------------------------------------------------------------
+# Optional CI/CD variables: VITE_* (cloud endpoints baked into the build), and for a signed and
+# notarized macOS build CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD,
+# APPLE_TEAM_ID. Without them electron-builder produces an unsigned build.
+.upload-assets:
+  script:
+    - |
+      # Upload each installer and write "name url" lines for the release job.
+      for f in release/*.AppImage release/*.dmg release/*.zip release/*.blockmap release/latest*.yml; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        curl --fail -sS --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$f" "$PACKAGE_URL/$name" >/dev/null
+        echo "$name $PACKAGE_URL/$name" >> "assets-$CI_JOB_NAME.txt"
+      done
+      test -s "assets-$CI_JOB_NAME.txt"
+
+.release-build:
+  stage: build
+  interruptible: false
+  timeout: 2h
+  variables:
+    PACKAGE_URL: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/eigent/${CI_COMMIT_TAG}
+  artifacts:
+    paths: ["assets-*.txt"]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+
+release-linux:
+  extends: .release-build
+  image: node:20-bookworm
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq libfuse2 >/dev/null
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - npm install -g bun
+    - npm install --no-audit --no-fund
+  script:
+    - npm run build:linux
+    - !reference [.upload-assets, script]
+
+release-macos:
+  extends: .release-build
+  tags: [macos]  # shell runner on a Mac with node 20, uv and Xcode tools
+  before_script:
+    - rm -rf node_modules release
+    - command -v bun || npm install -g bun
+    - npm install --no-audit --no-fund
+  script:
+    # electron-builder signs many files at once; raise the open-file limit (EMFILE).
+    - ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
+    - npm run build:mac -- --arm64
+    - !reference [.upload-assets, script]
+
+publish-release:
+  stage: release
+  image:
+    name: registry.gitlab.com/gitlab-org/cli:latest
+    entrypoint: [""]
+  interruptible: false
+  needs: [release-linux, release-macos]
+  variables:
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+  script:
+    - |
+      links=""
+      for line in $(cat assets-*.txt | tr ' ' '|'); do
+        name=${line%%|*}; url=${line#*|}
+        case "$name" in *.blockmap|latest*.yml) type=other ;; *) type=package ;; esac
+        links="$links{\"name\":\"$name\",\"url\":\"$url\",\"link_type\":\"$type\"},"
+      done
+      glab release create "$CI_COMMIT_TAG" --name "Eigent $CI_COMMIT_TAG" \
+        --notes "Desktop builds for $CI_COMMIT_TAG (Linux AppImage, macOS arm64)." \
+        --assets-links "[${links%,}]"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
