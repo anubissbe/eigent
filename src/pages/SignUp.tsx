@@ -39,9 +39,10 @@ const IS_LOCAL_MODE = import.meta.env.VITE_USE_LOCAL_PROXY === 'true';
 let lock = false;
 export default function SignUp() {
   const host = useHost();
-  // Always call hooks unconditionally - React Hooks must be called in the same order
-  const stackApp = useStackApp();
-  const app = HAS_STACK_KEYS ? stackApp : null;
+  // HAS_STACK_KEYS is a build-time constant, so hook order stays stable;
+  // useStackApp throws when App.tsx renders no StackProvider (no keys).
+  // eslint-disable-next-line react-hooks/rules-of-hooks
+  const app = HAS_STACK_KEYS ? useStackApp() : null;
   const { setAuth, initState: _initState } = useAuthStore();
   const navigate = useNavigate();
   const location = useLocation();
